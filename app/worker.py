@@ -2941,7 +2941,9 @@ class AccountWorker:
             # 多目標並行：真人事件用他本身當場景目標（各開各的一場）；
             # 水軍事件（姊妹互接）不指定目標，接群裡「最近推進」的那場——
             # 沒有專屬目標可推，拿最熱的現況當上下文即可（舊版單場也是這一場）。
-            _human_sender = sender not in self.managed_ids
+            # sender=0（缺 sender_id 的匿名事件）不該開目標場，否則燒掉一個
+            # 並行槽卻永遠沒人按 target 推進／關閉（幽靈場景）。
+            _human_sender = sender not in self.managed_ids and sender != 0
             scene_target = sender if _human_sender else None
             scene_row = await self.db.get_open_scene(group_id, scene_target)
             if scene_row is None and _human_sender:
@@ -11273,14 +11275,20 @@ class AccountWorker:
         # 這是所有對話送進 Telegram 的唯一出口（Single Point of Exit）。
         # 任何純英文碎片、少於 2 個漢字、系統拒答、代碼標記、或元話語，在這一層直接物理攔截丟棄！
         cjk_count = len(re.findall(r"[\u4e00-\u9fff]", text or ""))
+        _out_leak = text_guard.is_incomplete_leak(text)
         if (
             cjk_count < 2
             or text_guard.is_refusal(text)
             or text_guard.is_meta_speak(text)
             or text_guard.has_format_leak(text)
-            or text_guard.is_incomplete_leak(text)[0]
+            or _out_leak[0]
         ):
-            print(f"[{self.name}] FATAL LEAK BLOCKED AT TELEGRAM OUTBOUND: {text[:40]!r}", flush=True)
+            print(
+                f"[{self.name}] FATAL LEAK BLOCKED AT TELEGRAM OUTBOUND"
+                + (f" (incomplete:{_out_leak[1]})" if _out_leak[0] else "")
+                + f": {text[:40]!r}",
+                flush=True,
+            )
             self._last_send_blocked = "precondition"
             return False
 

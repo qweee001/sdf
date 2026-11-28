@@ -625,8 +625,11 @@ def has_format_leak(text: str) -> bool:
 # 所以每個 pattern 都要求「整句就是這個殘缺形狀」，句中出现不算。
 # ---------------------------------------------------------------------------
 _INCOMPLETE_TRAILING = re.compile(r"[：:]\s*$")
-# 整句正好是「單詞 - 單詞」目錄式標籤（兩側都是連續非空白 token）
+# 整句正好是「單詞 - 單詞」目錄式標籤（兩側都是連續非空白 token）。加一道中文門檻：
+# 至少一側含 CJK 才算標籤。「172 - 58」這種身材數字對（本群典型的報尺寸）不是標籤，
+# 誤殺它比漏放更糟（它坐在唯一出口上，被殺了不進重寫、直接消失且無日誌）。
 _INCOMPLETE_LABEL_DASH = re.compile(r"^\S+\s+[-–—]\s+\S+$")
+_CJK_ANY = re.compile(r"[\u4e00-\u9fff]")
 # 絕不能起句的字（麼／樣／噠）開頭＝前面那個字被吃掉。個／這 等不在此列，
 # 「那個是不是…」是真人講法，誤殺不得。
 _INCOMPLETE_DROPPED_LEAD = re.compile(r"^[麼樣噠]")
@@ -642,7 +645,7 @@ def is_incomplete_leak(text: str) -> tuple[bool, str]:
         return False, ""
     if _INCOMPLETE_TRAILING.search(t):
         return True, "trailing_colon"
-    if _INCOMPLETE_LABEL_DASH.match(t):
+    if _INCOMPLETE_LABEL_DASH.match(t) and _CJK_ANY.search(t):
         return True, "label_dash"
     if _INCOMPLETE_DROPPED_LEAD.match(t):
         return True, "dropped_lead"

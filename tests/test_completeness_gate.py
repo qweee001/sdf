@@ -60,6 +60,17 @@ def test_gerund_lead_passes():
     assert not is_incomplete_leak("那個是不是有點誇張")[0]
 
 
+def test_label_dash_needs_cjk():
+    # 身材數字對是本群典型的報尺寸，不是目錄標籤——坐在唯一出口上，誤殺就直接消失。
+    assert not is_incomplete_leak("172 - 58")[0]
+    assert not is_incomplete_leak("175-60")[0]
+
+
+def test_label_dash_with_cjk_still_caught():
+    bad, reason = is_incomplete_leak("身高 - 體重")
+    assert bad and reason == "label_dash"
+
+
 def test_empty_is_not_leak():
     # 空字串交給其他閘，這裡不搶判
     assert not is_incomplete_leak("")[0]

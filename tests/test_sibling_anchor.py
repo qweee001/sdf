@@ -40,5 +40,18 @@ def test_human_prev_row_unchanged():
     assert "姊妹說的" not in out
 
 
+def test_self_prev_row_does_not_tell_bot_to_roast_itself():
+    # 多 worker 共享 history，末行有時是本號自己剛落地的那則；
+    # 這是最容易叫機器人「反嗆自己」的路徑（B7），必須排除姊妹錨。
+    history = [
+        {"role": "user", "sender_name": "兜兜", "content": "你們看這張"},
+        {"role": "assistant", "sender_name": "小小", "content": "剛剝橘子 我看就是想換"},
+    ]
+    out = social_dynamics_hint(history, persona_name="小小")
+    assert "姊妹說的" not in out
+    assert "剛剝橘子" not in out
+    assert "自己講的" in out
+
+
 def test_empty_history_returns_empty():
     assert social_dynamics_hint([], persona_name="小小") == ""

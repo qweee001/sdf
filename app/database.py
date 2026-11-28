@@ -15,9 +15,18 @@ from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 
-# 同群並行場景上限（多目標演繹）。超過就不為新群友開場。
-# 3 場已足夠覆蓋四人水軍群裡同時活躍的話題；留 0 等於回到舊版單場。
-_MAX_PARALLEL_SCENES = int(os.getenv("SCENE_MAX_PARALLEL", "3") or 3)
+# 同群並行場景上限（多目標演繹）。索引改 per-target 後，群內可同時有多場。
+# 這個值只當「上限」用：夾進 [1, 32]，永遠生效——設 0 不再等於無限並行
+# （舊索引時代 0 才是單場；現在單場該用 SCENE_ENABLED=0，靠這個 knob 反推會炸場）。
+def _scene_max_parallel() -> int:
+    try:
+        n = int(os.getenv("SCENE_MAX_PARALLEL", "3") or 3)
+    except (TypeError, ValueError):
+        n = 3
+    return max(1, min(32, n))
+
+
+_MAX_PARALLEL_SCENES = _scene_max_parallel()
 
 
 _FIXED_LIVE_TEST_ACCOUNT_IDS = {

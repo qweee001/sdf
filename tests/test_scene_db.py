@@ -52,19 +52,32 @@ def test_parallel_scenes_are_capped():
         db = Database(path)
         await db.connect()
         try:
-            from app.database import _MAX_PARALLEL_SCENES
+            from app import database
 
-            opened = []
-            for t in range(_MAX_PARALLEL_SCENES):
+            cap = database._MAX_PARALLEL_SCENES
+            # 上限必須永遠 ≥1（SCENE_MAX_PARALLEL=0 不得變成無限並行）
+            assert cap >= 1
+            for t in range(cap):
                 s = await db.open_scene(321, 9000 + t, "浴室")
                 assert s is not None
-                opened.append(s["id"])
             # 超過並行上限：不再為新目標開場（回 None），避免萬人群場爆炸
             assert await db.open_scene(321, 9999, "車上") is None
         finally:
             await db.close()
 
     asyncio.run(main())
+
+
+def test_max_parallel_clamps_zero_and_negative():
+    # 回滾語意：SCENE_MAX_PARALLEL=0/-5 不能解開封頂（舊版 0=單場，新索引下 0=無限）
+    from app.database import _scene_max_parallel
+
+    for bad in ("0", "-5", "abc", ""):
+        os.environ["SCENE_MAX_PARALLEL"] = bad
+        assert _scene_max_parallel() >= 1
+    os.environ["SCENE_MAX_PARALLEL"] = "9999"
+    assert _scene_max_parallel() == 32
+    os.environ.pop("SCENE_MAX_PARALLEL", None)
 
 
 

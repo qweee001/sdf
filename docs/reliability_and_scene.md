@@ -46,7 +46,10 @@ warm → build → peak → aftercare → closed
 ```
 
 - 階段只由代碼判定（模型不自報），轉移全部帶滯回與硬上限
-- 同群同時只允許一場（`idx_group_scenes_open` 部分唯一索引）
+- 同群同目標只允許一場（`idx_group_scenes_open_target` 部分唯一索引）；
+  不同目標可並行，上限 `SCENE_MAX_PARALLEL`（默認 3，夾在 1–32）。
+  要回到「一個群只有一場」的舊語意請用 `SCENE_ENABLED=0`，不要把上限設 0——
+  索引已是 per-target，0 在上限層被夾成 1，靠它反推反而會炸場
 - 推進用 CAS（`transition_scene` 的 `WHERE stage = ?`），多號併發搶輸的一方放棄
 - 開場抽一個 `goal`（「這一場只做一件事」），build 之後不准換場
 - aftercare 只准一句：一個生活碎片＋一個身體餘溫，然後關場
