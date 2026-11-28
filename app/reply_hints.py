@@ -146,10 +146,25 @@ def social_dynamics_hint(history: list[dict], *, persona_name: str) -> str:
         )
     last = rows[-1]
     if str(last.get("role")) == "assistant":
-        parts.append(
-            "上一則是姊妹說的：請優先【吐槽、質疑、拆台或翻白眼】"
-            "（例如「又在臭美」「你說到最後還不是要買」），不要一味捧場附和。"
-        )
+        prev_name = str(last.get("sender_name") or "").strip()
+        prev_text = str(last.get("content") or "").strip()[:40]
+        # 連發第二則塌陷的根因：上一則是姊妹時，原本只給「優先吐槽」的態度、
+        # 沒有可接的落點，模型就退化成「新增能力 HTML：」這種標籤腔。補上姊妹
+        # 那句的原話與暱稱當錨，強制接它的具體詞（或另起一件小事），禁止沒下文的標題。
+        anchor = ""
+        if prev_text:
+            who = f"{prev_name} 剛說的「{prev_text}」" if prev_name else f"姊妹剛說的「{prev_text}」"
+            anchor = (
+                f"上一則是姊妹說的：{who}。請【接她的具體詞】去吐槽、質疑、拆台或翻白眼"
+                f"（例如抓她那句裡的某個字反嗆），或乾脆另起一件跟你有關的小事；"
+                "不准寫成沒下文的標題／公告，結尾不要冒號或頓號。"
+            )
+        else:
+            anchor = (
+                "上一則是姊妹說的：請優先【吐槽、質疑、拆台或翻白眼】"
+                "（例如「又在臭美」「你說到最後還不是要買」），不要一味捧場附和。"
+            )
+        parts.append(anchor)
     else:
         parts.append(
             "如果群友這句話沒有爆點、很普通，你可以選擇【只回一個表情／短評／"

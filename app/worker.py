@@ -1022,6 +1022,11 @@ class AccountWorker:
         return text_guard.is_meta_speak(text)
 
     @staticmethod
+    def _is_incomplete_leak(text):
+        """殘句三型（冒號收尾／名詞-標籤／首字脫落）：回 (bool, reason)。"""
+        return text_guard.is_incomplete_leak(text)
+
+    @staticmethod
     def _normalized_reply(text):
         return text_guard.normalized_reply(text)
 
@@ -2429,6 +2434,14 @@ class AccountWorker:
         default_cross = float(getattr(self.config, "water_cross_talk_probability", 0.45))
         cross_prob = await self._get_runtime_float("water_cross_talk_probability", default_cross)
         probability = 0.85 if called else max(0.0, min(1.0, cross_prob))
+        # burst 內機率遞減：接龍（非點名）時，本回合水軍已開口愈多，愈該收聲留空間給真人。
+        # 連發第二、三則是塌陷高發位（線上 27 次第二則 13 次出缺陷＝48%）：沒新的真人輸入，
+        # 模型沒東西可接就冒出標籤腔。這裡按本回合已發言數把門檻乘衰減，第二則起明顯更容易擲不中，
+        # 從源頭少發那些「沒有落點」的第二則（比事後攔殘句更省一次生成）。點名不吃衰減。
+        if not called:
+            _turns = int(self.topic_turn_counts.get(group_id, 0) or 0)
+            if _turns >= 1:
+                probability *= max(0.25, 1.0 - 0.45 * _turns)
         probability_key = f"managed-followup:{group_id}:{message_id}".encode()
         score = int.from_bytes(
             hashlib.blake2b(probability_key, digest_size=8).digest(), "big"
@@ -2925,30 +2938,36 @@ class AccountWorker:
         try:
             incoming = str(getattr(event, "raw_text", "") or "")
             sender = int(getattr(event, "sender_id", 0) or 0)
-            scene_row = await self.db.get_open_scene(group_id)
-            if scene_row is None:
+            # 多目標並行：真人事件用他本身當場景目標（各開各的一場）；
+            # 水軍事件（姊妹互接）不指定目標，接群裡「最近推進」的那場——
+            # 沒有專屬目標可推，拿最熱的現況當上下文即可（舊版單場也是這一場）。
+            _human_sender = sender not in self.managed_ids
+            scene_target = sender if _human_sender else None
+            scene_row = await self.db.get_open_scene(group_id, scene_target)
+            if scene_row is None and _human_sender:
                 # 同伴（水軍）之間互撩不開場：那是同一組人，換目標才需要新場
-                if sender not in self.managed_ids:
-                    cooldown = await self.db.scene_cooldown_left(
-                        group_id, float(getattr(cfg, "scene_cooldown_seconds", 1800) or 1800)
+                cooldown = await self.db.scene_cooldown_left(
+                    group_id,
+                    float(getattr(cfg, "scene_cooldown_seconds", 1800) or 1800),
+                    sender,
+                )
+                reason = _scene.should_open(
+                    explicit_axes=self._explicit_axes(incoming),
+                    mentioned=bool(getattr(event, "mentioned", False)),
+                    booking_asked=any(
+                        mark in incoming for mark in self._ASK_BOOKING_MARKS
+                    ),
+                    cooldown_left=cooldown,
+                )
+                if reason:
+                    scene_row = await self.db.open_scene(
+                        group_id, sender, _scene.sample_goal()
                     )
-                    reason = _scene.should_open(
-                        explicit_axes=self._explicit_axes(incoming),
-                        mentioned=bool(getattr(event, "mentioned", False)),
-                        booking_asked=any(
-                            mark in incoming for mark in self._ASK_BOOKING_MARKS
-                        ),
-                        cooldown_left=cooldown,
-                    )
-                    if reason:
-                        scene_row = await self.db.open_scene(
-                            group_id, sender, _scene.sample_goal()
+                    if scene_row:
+                        self.stats["scene_opened"] = (
+                            int(self.stats.get("scene_opened", 0)) + 1
                         )
-                        if scene_row:
-                            self.stats["scene_opened"] = (
-                                int(self.stats.get("scene_opened", 0)) + 1
-                            )
-                            self.stats["scene_last_open_reason"] = reason
+                        self.stats["scene_last_open_reason"] = reason
             if scene_row is None:
                 return ""
 
@@ -10105,6 +10124,10 @@ class AccountWorker:
         format_leak = self._has_format_leak(reply)
         refusal = self._is_refusal(reply)
         meta_speak = self._is_meta_speak(reply)
+        # 完整性閘（殘句三型）：句子「沒說完」的結構性洩漏，與 format_leak 同為硬傷。
+        # 三型都是純字串判得出來的形狀（見 text_guard.is_incomplete_leak）。
+        _incomplete_reason = self._is_incomplete_leak(reply)[1]
+        incomplete = bool(_incomplete_reason)
         # 語言硬底線：台灣約砲群發言必須包含中文漢字。全英文或無中文直接視為模型報錯/拒答丟棄！
         cjk_count = len(re.findall(r"[\u4e00-\u9fff]", reply))
         # 外語碎片同樣算模型跑掉：假名／韓文／孟加拉文／成串拉丁字母。
@@ -10174,18 +10197,20 @@ class AccountWorker:
             _blocked = (
                 format_leak or refusal or too_long or too_short
                 or time_mismatch or simplified or too_flat or broken_subject
+                or incomplete
             )
         else:
             _blocked = (
                 format_leak or refusal or too_long or too_short
                 or fact_bad or own_echo or tic_hit or too_flat or broken_subject
+                or incomplete
             )
         # P1-5：破綻分硬結構／軟語感。硬的一律擋；只有軟語感不合格時，
         # 先只計數觀察（默認），開了 GUARD_SOFT_ENFORCE 才放行——
         # 這種句子重寫四五秒往往還是同一句話，鬆掉能明顯提高出話率。
         _hard_hit = bool(
             format_leak or too_long or too_short or time_mismatch or simplified
-            or gender_term
+            or gender_term or incomplete
         )
         _soft_hit = bool(
             refusal or own_echo or tic_hit or too_flat or broken_subject
@@ -10240,6 +10265,8 @@ class AccountWorker:
                 if tic_hit
                 else "too_short"
                 if too_short
+                else "incomplete_leak"
+                if incomplete
                 else "too_long"
             )
             self.stats["policy_violation"] = int(self.stats.get("policy_violation", 0)) + 1
@@ -10269,6 +10296,22 @@ class AccountWorker:
             )
         if format_leak:
             correction += "嚴禁輸出任何 XML 標籤或 markdown 標記，只輸出純對話文字。"
+        if incomplete:
+            if _incomplete_reason == "trailing_colon":
+                correction += (
+                    "上一版寫到冒號就停，後面沒有內容（像系統公告，不是人講話）。"
+                    "把要講的那句話完整寫出來，結尾不要留冒號或頓號。"
+                )
+            elif _incomplete_reason == "label_dash":
+                correction += (
+                    "上一版是「名詞 - 名詞」的標籤格式（像目錄標題），不是一句人話。"
+                    "改寫成你在群裡實際會打出的那句完整的話。"
+                )
+            else:
+                correction += (
+                    "上一版開頭掉了字（像是從句中開始講）。"
+                    "重打完整的一句，第一個字要能獨立起句。"
+                )
         if meta_speak:
             correction += (
                 "上一版在講你被交代了什麼（像在自我介紹工作內容），不是在講話。"
@@ -10329,6 +10372,9 @@ class AccountWorker:
         retry_format_leak = self._has_format_leak(retry)
         retry_refusal = self._is_refusal(retry)
         retry_meta = self._is_meta_speak(retry)
+        # 重寫後仍是殘句：直接丟。殘句是硬結構，重寫多半還是同一個形狀
+        # （模型沒東西可說時，二次生成照樣冒出標籤腔），再發就是線上那三條洩漏。
+        retry_incomplete = self._is_incomplete_leak(retry)[0]
         retry_own_echo = self._is_own_echo(
             retry, self._own_echo_recent(group_id)
         ) or self._burst_echo(retry, group_id)
@@ -10344,6 +10390,7 @@ class AccountWorker:
             retry_format_leak or retry_refusal or retry_meta or retry_own_echo
             or retry_tic or retry_time_mismatch or retry_gender_term
             or retry_simplified or retry_group_meta or retry_video_topic
+            or retry_incomplete
         ):
             # 超出一倍半就是真的話太多（真人中位 9 字、水軍 19）：切回帶內再發，
             # 不是整段照發。只在逗號切，不留斷尾。
@@ -10370,6 +10417,7 @@ class AccountWorker:
             or retry_simplified
             or retry_group_meta
             or retry_video_topic
+            or retry_incomplete
         ):
             reason = (
                 "refusal"
@@ -10394,6 +10442,8 @@ class AccountWorker:
                 if retry_tic
                 else "too_short"
                 if too_short
+                else "incomplete_leak"
+                if retry_incomplete
                 else "too_long"
             )
             self.stats["policy_violation"] = int(self.stats.get("policy_violation", 0)) + 1
@@ -11228,6 +11278,7 @@ class AccountWorker:
             or text_guard.is_refusal(text)
             or text_guard.is_meta_speak(text)
             or text_guard.has_format_leak(text)
+            or text_guard.is_incomplete_leak(text)[0]
         ):
             print(f"[{self.name}] FATAL LEAK BLOCKED AT TELEGRAM OUTBOUND: {text[:40]!r}", flush=True)
             self._last_send_blocked = "precondition"
@@ -11236,6 +11287,13 @@ class AccountWorker:
         # 固定說法校正放在唯一出口：回覆路徑原本有、主動路徑沒有，
         # 群裡照樣冒出「找助理了解喔」（群裡真人講「聯絡助理」）。
         text = text_guard.fix_phrases(text)
+
+        # 句中換行＝一條訊息兩行（實測 05:42:17 小小「…還嘴硬吧你\n冷氣太強」帶 \n 落地）。
+        # 生成層不碰（長鏡頭要靠換行→逗號拆句），只在真正要進 Telegram 的這一刻併平，
+        # 確保「禁止換行拆兩氣泡」的約定對所有路徑（回覆／主動／連發）一致生效。
+        if "\n" in text or "\r" in text:
+            text = re.sub(r"[\r\n]+", " ", text)
+            text = re.sub(r" {2,}", " ", text).strip()
 
         _hard_cap = (
             240

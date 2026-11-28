@@ -15,6 +15,10 @@ from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 
+# 同群並行場景上限（多目標演繹）。超過就不為新群友開場。
+# 3 場已足夠覆蓋四人水軍群裡同時活躍的話題；留 0 等於回到舊版單場。
+_MAX_PARALLEL_SCENES = int(os.getenv("SCENE_MAX_PARALLEL", "3") or 3)
+
 
 _FIXED_LIVE_TEST_ACCOUNT_IDS = {
     "2ce525dfb0d4",
@@ -444,11 +448,18 @@ class Database:
                 close_reason TEXT
             )
         """)
-        # 同群同時只允許一場未閉合的場景；closed_at 一旦寫入就讓出位置
+        # 同群同目標只允許一場未閉合的場景（多目標並行，2026-11-24）；
+        # closed_at 一旦寫入就讓出位置。舊版索引是 (group_id)，一個群只能有一場，
+        # 群裡多人同時開話題時只有第一個享受到場景推演——改成 (group_id,
+        # target_member_id) 後各開各的，並行上限由 open_scene 的 COUNT 守。
         await db.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_group_scenes_open
-            ON group_scenes (group_id) WHERE closed_at IS NULL
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_group_scenes_open_target
+            ON group_scenes (group_id, target_member_id) WHERE closed_at IS NULL
         """)
+        # 遷移：舊版是 (group_id) 單鍵唯一索引，一個群只能有一場。留着它，
+        # 新目標的 INSERT 會被舊約束擋死（表面看是 open_scene 回 None）。
+        # DROP 舊名，冪等、無資料損失（同群殘留的多筆舊場次不受影響）。
+        await db.execute("DROP INDEX IF EXISTS idx_group_scenes_open")
         await db.execute("""
             CREATE INDEX IF NOT EXISTS idx_group_scenes_recent
             ON group_scenes (group_id, closed_at DESC)
@@ -2612,34 +2623,64 @@ class Database:
         "aftercare_sent, opened_at, stage_entered_at, closed_at, close_reason"
     )
 
-    async def get_open_scene(self, group_id: int) -> dict | None:
-        """目前未閉合的場景；沒有就 None。"""
+    async def get_open_scene(self, group_id: int, target_member_id: int | None = None) -> dict | None:
+        """目前未閉合的場景；指定目標時只回那個人那場，沒指定回「最近推進」的一場。
+
+        多目標並行（2026-11-24）：一個群可同時有多場（各自跟不同群友），
+        呼叫方（worker 接某人的訊息）帶 target 取自己那場；群級總覽不帶 target，
+        取 stage_entered_at 最新的一場代表「此刻群裡最熱的那齣戲」。
+        """
         try:
             gid = int(group_id)
         except (TypeError, ValueError):
             return None
-        cursor = await self._c.execute(
-            f"SELECT {self._SCENE_COLS} FROM group_scenes "
-            "WHERE group_id = ? AND closed_at IS NULL",
-            (gid,),
-        )
+        if target_member_id is not None:
+            try:
+                target = int(target_member_id)
+            except (TypeError, ValueError):
+                return None
+            cursor = await self._c.execute(
+                f"SELECT {self._SCENE_COLS} FROM group_scenes "
+                "WHERE group_id = ? AND target_member_id = ? AND closed_at IS NULL",
+                (gid, target),
+            )
+        else:
+            cursor = await self._c.execute(
+                f"SELECT {self._SCENE_COLS} FROM group_scenes "
+                "WHERE group_id = ? AND closed_at IS NULL "
+                "ORDER BY stage_entered_at DESC LIMIT 1",
+                (gid,),
+            )
         row = await cursor.fetchone()
         await cursor.close()
         return dict(row) if row else None
 
     async def open_scene(self, group_id: int, target_member_id: int, goal: str) -> dict | None:
-        """開一場。同群已有未閉合場景時回那一場（不覆蓋、不清零）。
+        """為某個群友開一場。同群該目標已有未閉合場景時回那一場（不覆蓋、不清零）。
 
-        併發下靠 idx_group_scenes_open 的唯一性擋重複，衝突就回頭讀。
+        併發下靠 idx_group_scenes_open_target 的唯一性擋重複，衝突就回頭讀。
+        同群並行場次有上限 _MAX_PARALLEL_SCENES：超過就不為新目標開場（回 None），
+        避免萬人群裡每個露骨真人各開一場把場炸掉。
         """
         try:
             gid = int(group_id)
             target = int(target_member_id or 0)
         except (TypeError, ValueError):
             return None
-        existing = await self.get_open_scene(gid)
+        existing = await self.get_open_scene(gid, target)
         if existing:
             return existing
+        # 並行上限：群內未閉合場景已達上限且這是新目標 → 不開
+        if _MAX_PARALLEL_SCENES > 0:
+            cursor = await self._c.execute(
+                "SELECT COUNT(DISTINCT target_member_id) AS n FROM group_scenes "
+                "WHERE group_id = ? AND closed_at IS NULL",
+                (gid,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row and int(row["n"] or 0) >= _MAX_PARALLEL_SCENES:
+                return None
         now = time.time()
         scene_id = f"{gid}:{target}:{int(now * 1000)}:{secrets.token_hex(3)}"
         try:
@@ -2651,13 +2692,13 @@ class Database:
             )
             await self._commit()
         except Exception:
-            # 唯一索引衝突（另一號搶先開了）：回滾後讀既有那場
+            # 唯一索引衝突（另一號搶先開了同一目標）：回滾後讀既有那場
             try:
                 await self._c.rollback()
             except Exception:
                 pass
-            return await self.get_open_scene(gid)
-        return await self.get_open_scene(gid)
+            return await self.get_open_scene(gid, target)
+        return await self.get_open_scene(gid, target)
 
     async def transition_scene(
         self,
@@ -2705,18 +2746,36 @@ class Database:
         )
         await self._commit()
 
-    async def scene_cooldown_left(self, group_id: int, cooldown_seconds: float) -> float:
-        """關場後的冷卻剩餘秒數（同一 target 短期不要立刻重開）。"""
+    async def scene_cooldown_left(
+        self, group_id: int, cooldown_seconds: float, target_member_id: int | None = None
+    ) -> float:
+        """關場後的冷卻剩餘秒數（同一 target 短期不要立刻重開）。
+
+        多目標並行：帶 target 時只看那個人上一場的關閉時間，A 的冷卻不誤擋 B；
+        不帶時退回群級（最後一場），維持舊呼叫點語意。
+        """
         try:
             gid = int(group_id)
         except (TypeError, ValueError):
             return 0.0
-        cursor = await self._c.execute(
-            "SELECT closed_at FROM group_scenes "
-            "WHERE group_id = ? AND closed_at IS NOT NULL "
-            "ORDER BY closed_at DESC LIMIT 1",
-            (gid,),
-        )
+        if target_member_id is not None:
+            try:
+                target = int(target_member_id)
+            except (TypeError, ValueError):
+                return 0.0
+            cursor = await self._c.execute(
+                "SELECT closed_at FROM group_scenes "
+                "WHERE group_id = ? AND target_member_id = ? AND closed_at IS NOT NULL "
+                "ORDER BY closed_at DESC LIMIT 1",
+                (gid, target),
+            )
+        else:
+            cursor = await self._c.execute(
+                "SELECT closed_at FROM group_scenes "
+                "WHERE group_id = ? AND closed_at IS NOT NULL "
+                "ORDER BY closed_at DESC LIMIT 1",
+                (gid,),
+            )
         row = await cursor.fetchone()
         await cursor.close()
         if not row or not row["closed_at"]:

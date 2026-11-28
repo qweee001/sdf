@@ -15,26 +15,57 @@ def _fresh_db_path() -> str:
     return DB
 
 
-def test_open_scene_is_single_per_group():
+def test_open_scene_is_parallel_per_target():
     path = _fresh_db_path()
 
     async def main():
         db = Database(path)
         await db.connect()
         try:
-            first = await db.open_scene(111, 900, "浴室")
-            assert first and first["stage"] == "warm"
-            # 同群再開一次：回既有那場，不覆蓋、goal 不換
-            again = await db.open_scene(111, 901, "沙發")
-            assert again["id"] == first["id"]
+            a = await db.open_scene(111, 900, "浴室")
+            assert a and a["stage"] == "warm"
+            # 同群同一目標再開：回既有那場，不覆蓋、goal 不換
+            again = await db.open_scene(111, 900, "沙發")
+            assert again["id"] == a["id"]
             assert again["goal"] == "浴室"
-            # 另一個群是獨立的一場
+            # 同群不同目標＝獨立的一場（多目標並行）
+            b = await db.open_scene(111, 902, "車上")
+            assert b["id"] != a["id"]
+            assert await db.get_open_scene(111, 900) is not None
+            assert await db.get_open_scene(111, 902) is not None
+            # 不指定目標時回「最近推進」的那場（群級 lookup 回退）
+            latest = await db.get_open_scene(111)
+            assert latest["target_member_id"] in (900, 902)
+            # 另一個群是獨立的
             other = await db.open_scene(222, 900, "車上")
-            assert other["id"] != first["id"]
+            assert other["id"] != a["id"]
         finally:
             await db.close()
 
     asyncio.run(main())
+
+
+def test_parallel_scenes_are_capped():
+    path = _fresh_db_path()
+
+    async def main():
+        db = Database(path)
+        await db.connect()
+        try:
+            from app.database import _MAX_PARALLEL_SCENES
+
+            opened = []
+            for t in range(_MAX_PARALLEL_SCENES):
+                s = await db.open_scene(321, 9000 + t, "浴室")
+                assert s is not None
+                opened.append(s["id"])
+            # 超過並行上限：不再為新目標開場（回 None），避免萬人群場爆炸
+            assert await db.open_scene(321, 9999, "車上") is None
+        finally:
+            await db.close()
+
+    asyncio.run(main())
+
 
 
 def test_transition_cas_only_first_wins():

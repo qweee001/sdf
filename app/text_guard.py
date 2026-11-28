@@ -614,6 +614,41 @@ def has_format_leak(text: str) -> bool:
         )
     )
 
+# ---------------------------------------------------------------------------
+# 完整性閘（殘句三型）：句子「沒說完」的結構性洩漏。
+# 線上真實案例（docs/group_chat_audit_and_optimization.md）：
+#   06:06:48 小小  「新增能力 HTML：」        ← 冒號收尾無正文（公告腔）
+#   06:41:22 小天後「規範 - 繁體中文輸出」     ← 名詞-破折號-名詞（標籤）
+#   06:19:57 RICH  「麼大不是要誇我吧」        ← 首字脫落（這麼→麼）
+# 既有閘全放行：字數夠、無 Markdown、主謂沒斷、無簡體、無性別詞。這三型都是
+# 「形狀」判得出來的硬結構，純字串即可，不需模型。誤殺真人句的代價比漏放更高，
+# 所以每個 pattern 都要求「整句就是這個殘缺形狀」，句中出现不算。
+# ---------------------------------------------------------------------------
+_INCOMPLETE_TRAILING = re.compile(r"[：:]\s*$")
+# 整句正好是「單詞 - 單詞」目錄式標籤（兩側都是連續非空白 token）
+_INCOMPLETE_LABEL_DASH = re.compile(r"^\S+\s+[-–—]\s+\S+$")
+# 絕不能起句的字（麼／樣／噠）開頭＝前面那個字被吃掉。個／這 等不在此列，
+# 「那個是不是…」是真人講法，誤殺不得。
+_INCOMPLETE_DROPPED_LEAD = re.compile(r"^[麼樣噠]")
+
+
+def is_incomplete_leak(text: str) -> tuple[bool, str]:
+    """回 (是否殘句, 原因)。原因 ∈ {trailing_colon, label_dash, dropped_lead, ""}。
+
+    空字串不在此閘判（交給 cjk_count／too_short 等其他閘），回 (False, "")。
+    """
+    t = str(text or "").strip()
+    if not t:
+        return False, ""
+    if _INCOMPLETE_TRAILING.search(t):
+        return True, "trailing_colon"
+    if _INCOMPLETE_LABEL_DASH.match(t):
+        return True, "label_dash"
+    if _INCOMPLETE_DROPPED_LEAD.match(t):
+        return True, "dropped_lead"
+    return False, ""
+
+
 def is_meta_speak(text: str) -> bool:
     """模型在「描述自己被交代的工作」，不是在講話。
 
